@@ -3,6 +3,32 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field
 
 Question = Annotated[str, Field(min_length=1, max_length=2_000)]
+ProviderId = Literal["claude-cli", "codex-cli", "anthropic-api"]
+# Becomes a command line argument, so it cannot start with a dash or hold shell characters
+ModelId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")]
+
+
+class Connection(BaseModel):
+    provider: ProviderId = "claude-cli"
+    model: ModelId | None = None
+    # Comes from a header, because validation errors repeat the body
+    api_key: str | None = Field(default=None, repr=False)
+
+
+class Model(BaseModel):
+    id: str
+    name: str
+
+
+class Provider(BaseModel):
+    id: ProviderId
+    available: bool
+    default_model: str | None
+    models: list[Model]
+
+
+class ProvidersResponse(BaseModel):
+    providers: list[Provider]
 
 
 class Message(BaseModel):
