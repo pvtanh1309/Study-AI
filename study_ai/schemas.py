@@ -2,8 +2,12 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from .prices import get_cost
+
 Question = Annotated[str, Field(min_length=1, max_length=2_000)]
-ProviderId = Literal["claude-cli", "codex-cli", "anthropic-api"]
+ProviderId = Literal[
+    "claude-cli", "codex-cli", "anthropic-api", "gemini-api", "deepseek-api"
+]
 # Becomes a command line argument, so it cannot start with a dash or hold shell characters
 ModelId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")]
 
@@ -48,8 +52,40 @@ class QueriesRequest(BaseModel):
     history: list[Message] = Field(default=[], max_length=10)
 
 
+class Usage(BaseModel):
+    model: str
+    # Includes the cached ones
+    input_tokens: int
+    cached_input_tokens: int
+    output_tokens: int
+    # List price, also for the CLIs, whose subscription covers it. None when not known
+    cost_usd: float | None
+
+    @classmethod
+    def priced(
+        cls,
+        model: str,
+        input_tokens: int,
+        cached_input_tokens: int,
+        output_tokens: int,
+    ) -> "Usage":
+        return cls(
+            model=model,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=get_cost(model, input_tokens, cached_input_tokens, output_tokens),
+        )
+
+
+class Reply(BaseModel):
+    text: str
+    usage: Usage
+
+
 class QueriesResponse(BaseModel):
     queries: list[str]
+    usage: Usage
 
 
 class AnswerRequest(QueriesRequest):
@@ -58,3 +94,4 @@ class AnswerRequest(QueriesRequest):
 
 class AnswerResponse(BaseModel):
     answer: str
+    usage: Usage

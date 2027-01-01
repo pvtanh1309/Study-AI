@@ -77,12 +77,12 @@ def create_queries(
     body: QueriesRequest, connection: ChosenConnection
 ) -> QueriesResponse:
     prompt = queries_prompt(body.question, body.history)
-    return QueriesResponse(
-        queries=parse_queries(ask(connection, "search", QUERIES_SYSTEM, prompt))
-    )
+    reply = ask(connection, "search", QUERIES_SYSTEM, prompt)
+    return QueriesResponse(queries=parse_queries(reply.text), usage=reply.usage)
 
 
 @app.post("/v1/answers")
 def create_answer(body: AnswerRequest, connection: ChosenConnection) -> AnswerResponse:
     prompt = answer_prompt(body.question, body.history, body.sources)
-    return AnswerResponse(answer=ask(connection, "answer", ANSWER_SYSTEM, prompt))
+    reply = ask(connection, "answer", ANSWER_SYSTEM, prompt)
+    return AnswerResponse(answer=reply.text, usage=reply.usage)

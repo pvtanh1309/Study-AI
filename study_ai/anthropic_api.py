@@ -5,6 +5,7 @@ import logging
 import anthropic
 
 from .errors import AiError
+from .schemas import Reply, Usage
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ def _to_error(error: anthropic.APIError) -> AiError:
     return AiError(502, "The Claude API could not answer. Try again.")
 
 
-def ask_api(system: str, prompt: str, model: str, api_key: str | None) -> str:
+def ask_api(system: str, prompt: str, model: str, api_key: str | None) -> Reply:
     client = _client(api_key)
     try:
         message = client.messages.create(
@@ -66,7 +67,12 @@ def ask_api(system: str, prompt: str, model: str, api_key: str | None) -> str:
     ).strip()
     if not text:
         raise AiError(502, "The Claude API could not answer. Try again.")
-    return text
+    usage = message.usage
+    return Reply(
+        text=text,
+        # Nothing is cached, because every prompt is different
+        usage=Usage.priced(model, usage.input_tokens, 0, usage.output_tokens),
+    )
 
 
 def check_key(model: str, api_key: str | None) -> None:
