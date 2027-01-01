@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .errors import AiError, cli_error
 from .process import execute, find, run_cli
+from .schemas import Reply, Usage
 
 logger = logging.getLogger(__name__)
 
@@ -76,9 +77,10 @@ def _command(executable: str, instructions: Path, model: str, quick: bool) -> li
     ]
 
 
-def _read_events(stdout: str) -> tuple[str, str]:
-    """Returns the last answer and the error that ended the turn."""
+def _read_events(stdout: str) -> tuple[str, str, dict[str, int]]:
+    """Returns the last answer, the error that ended the turn and the token counts."""
     answer = error = ""
+    usage: dict[str, int] = {}
     for line in stdout.splitlines():
         try:
             event = json.loads(line)
@@ -99,10 +101,11 @@ def _read_events(stdout: str) -> tuple[str, str]:
             error = error or str(event.get("message") or "")
         elif event.get("type") == "turn.completed":
             error = ""
-    return answer, error
+            usage = event.get("usage") or {}
+    return answer, error, usage
 
 
-def ask_codex(system: str, prompt: str, model: str, quick: bool = False) -> str:
+def ask_codex(system: str, prompt: str, model: str, quick: bool = False) -> Reply:
     executable = find(NAME, "codex")
     with (
         tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder,
@@ -118,12 +121,20 @@ def ask_codex(system: str, prompt: str, model: str, quick: bool = False) -> str:
             _environment(),
         )
 
-    answer, error = _read_events(stdout)
+    answer, error, usage = _read_events(stdout)
     if code != 0 or error or not answer.strip():
         reason = error or stderr
         logger.error("Codex CLI failed (exit %s): %s", code, reason[:300])
         raise cli_error(NAME, "codex login", reason)
-    return answer.strip()
+    return Reply(
+        text=answer.strip(),
+        usage=Usage.priced(
+            model,
+            input_tokens=usage.get("input_tokens") or 0,
+            cached_input_tokens=usage.get("cached_input_tokens") or 0,
+            output_tokens=usage.get("output_tokens") or 0,
+        ),
+    )
 
 
 def list_codex_models() -> list[dict[str, str]]:

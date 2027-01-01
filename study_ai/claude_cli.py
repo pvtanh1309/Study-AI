@@ -7,6 +7,7 @@ import tempfile
 
 from .errors import cli_error
 from .process import find, run_cli
+from .schemas import Reply, Usage
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,27 @@ def _command(executable: str, system: str, model: str) -> list[str]:
     ]
 
 
-def ask_claude(system: str, prompt: str, model: str) -> str:
+def _read_usage(output: dict, model: str) -> Usage:
+    # The CLI sometimes asks a small model something on its own, which `usage` leaves out
+    models: dict[str, dict] = output.get("modelUsage") or {}
+
+    def total(field: str) -> int:
+        return sum(usage.get(field) or 0 for usage in models.values())
+
+    cached = total("cacheReadInputTokens")
+    return Usage(
+        # The full name, where `model` can be a short one such as "sonnet"
+        model=max(models, key=lambda name: models[name].get("costUSD") or 0)
+        if models
+        else model,
+        input_tokens=total("inputTokens") + total("cacheCreationInputTokens") + cached,
+        cached_input_tokens=cached,
+        output_tokens=total("outputTokens"),
+        cost_usd=output.get("total_cost_usd"),
+    )
+
+
+def ask_claude(system: str, prompt: str, model: str) -> Reply:
     executable = find(NAME, "claude")
     # An empty folder keeps project files such as CLAUDE.md out of the prompt
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
@@ -62,4 +83,4 @@ def ask_claude(system: str, prompt: str, model: str) -> str:
     if failed or not result.strip():
         logger.error("Claude CLI failed (exit %s): %s", code, result[:300])
         raise cli_error(NAME, "claude", result)
-    return result.strip()
+    return Reply(text=result.strip(), usage=_read_usage(output, model))

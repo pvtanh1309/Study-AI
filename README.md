@@ -16,7 +16,8 @@ never opens the database.
 
 Requires [uv](https://docs.astral.sh/uv/) and the
 [Claude CLI](https://code.claude.com/docs), signed in on the same machine
-(run `claude` once). The Codex CLI (`codex login`) and a Claude API key work too.
+(run `claude` once). The Codex CLI (`codex login`) and
+an API key for Claude, Gemini or DeepSeek work too.
 
 ```sh
 uv run uvicorn study_ai.main:app --port 8100
@@ -36,9 +37,16 @@ Docmost chooses the provider with each request:
 
 | Header | Value |
 |---|---|
-| `X-AI-Provider` | `claude-cli` (default), `codex-cli` or `anthropic-api` |
+| `X-AI-Provider` | `claude-cli` (default), `codex-cli`, `anthropic-api`, `gemini-api` or `deepseek-api` |
 | `X-AI-Model` | Model for the answer, from `GET /v1/providers` |
-| `X-AI-Key` | Claude API key, only for `anthropic-api`. It is never stored or logged |
+| `X-AI-Key` | API key, only for the providers that end in `-api`. It is never stored or logged |
+
+## Tokens and cost
+
+Each answer comes with the tokens it used and their list price in US dollars, from
+[prices.py](study_ai/prices.py). It is an estimate: free tiers, discounts and taxes are
+not known here, and answers that fail are not counted. For the CLIs it is what the same
+tokens would cost through the API. When a company changes its prices, update that file.
 
 ## Security
 
@@ -48,7 +56,9 @@ Docmost chooses the provider with each request:
 - Claude runs without tools, MCP servers or user settings, because notes are
   untrusted text. Codex cannot drop every tool, so the ones that read files, run
   commands or use the web are off and its sandbox is read-only.
-- The question and the matching passages are sent to Anthropic, or to OpenAI with Codex.
+- The question and the matching passages are sent to the chosen company: Anthropic,
+  OpenAI, Google or DeepSeek. On Gemini's free tier Google may use them to improve its
+  products. DeepSeek stores data in China and may train on it.
 
 ## Test
 

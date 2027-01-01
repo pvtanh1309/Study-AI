@@ -4,14 +4,17 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from study_ai import anthropic_api, codex_cli, main, process
+from study_ai import anthropic_api, codex_cli, main, process, rest_api
+from study_ai.prices import get_cost
 from study_ai.prompts import answer_prompt, parse_queries
 from study_ai.schemas import Message, Source
 
@@ -52,6 +55,7 @@ def api(monkeypatch):
         message=SimpleNamespace(
             stop_reason="end_turn",
             content=[SimpleNamespace(type="text", text="Một trong hai [1]")],
+            usage=SimpleNamespace(input_tokens=1_000, output_tokens=100),
         ),
     )
 
@@ -83,12 +87,42 @@ def fail_with(cli, message):
 
 
 def test_answers_from_the_sources(cli):
-    cli.stdout = json.dumps({"is_error": False, "result": "Chọn một trong hai [1]"})
+    cli.stdout = json.dumps(
+        {
+            "is_error": False,
+            "result": "Chọn một trong hai [1]",
+            "total_cost_usd": 0.02,
+            "modelUsage": {
+                # A call the CLI makes on its own
+                "claude-haiku-5-5": {
+                    "inputTokens": 50,
+                    "outputTokens": 5,
+                    "costUSD": 0.001,
+                },
+                "claude-sonnet-5-6": {
+                    "inputTokens": 2,
+                    "cacheCreationInputTokens": 900,
+                    "cacheReadInputTokens": 100,
+                    "outputTokens": 14,
+                    "costUSD": 0.019,
+                },
+            },
+        }
+    )
     response = client.post(
         "/v1/answers", json={"question": "CAP là gì?", "sources": [SOURCE]}
     )
 
-    assert response.json() == {"answer": "Chọn một trong hai [1]"}
+    assert response.json() == {
+        "answer": "Chọn một trong hai [1]",
+        "usage": {
+            "model": "claude-sonnet-5-6",
+            "input_tokens": 1_052,
+            "cached_input_tokens": 100,
+            "output_tokens": 19,
+            "cost_usd": 0.02,
+        },
+    }
     assert "Nhất quán hoặc sẵn sàng" in cli.call.input
 
 
@@ -221,12 +255,20 @@ def test_answers_with_codex(cli):
         },
         codex_answer("Draft"),
         codex_answer("Một trong hai [1]"),
-        {"type": "turn.completed"},
+        {
+            "type": "turn.completed",
+            "usage": {
+                "input_tokens": 1_000_000,
+                "cached_input_tokens": 500_000,
+                "output_tokens": 1_000_000,
+            },
+        },
     )
     response = client.post(
         "/v1/answers", json={"question": "CAP?", "sources": [SOURCE]}, headers=CODEX
     )
-    assert response.json() == {"answer": "Một trong hai [1]"}
+    assert response.json()["answer"] == "Một trong hai [1]"
+    assert response.json()["usage"]["cost_usd"] == pytest.approx(0.05 + 0.005 + 0.5)
     assert cli.call.command[cli.call.command.index("--model") + 1] == "gpt-6-luna"
 
 
@@ -302,7 +344,8 @@ def test_answers_with_the_api_key(api):
         json={"question": "CAP?", "sources": [SOURCE]},
         headers={**API, "X-AI-Model": "claude-opus-5-6"},
     )
-    assert response.json() == {"answer": "Một trong hai [1]"}
+    assert response.json()["answer"] == "Một trong hai [1]"
+    assert response.json()["usage"]["cost_usd"] == pytest.approx(0.004 + 0.002)
     assert api.options["api_key"] == "test-key"
     assert api.options["base_url"] == "https://api.anthropic.com"
     assert api.request["model"] == "claude-opus-5-6"
@@ -345,6 +388,156 @@ def test_reports_a_refusal(api):
 
 def test_accepts_a_working_key(api):
     assert client.post("/v1/check", headers=API).status_code == 204
+
+
+GEMINI = {"X-AI-Provider": "gemini-api", "X-AI-Key": "test-key"}
+DEEPSEEK = {"X-AI-Provider": "deepseek-api", "X-AI-Key": "test-key"}
+
+
+@pytest.fixture
+def web(monkeypatch):
+    """Replaces the network; set `web.status` and `web.data` to choose the outcome."""
+    state = SimpleNamespace(status=200, data={}, error=None, request=None)
+
+    def handle(request):
+        state.request = request
+        if state.error:
+            raise state.error
+        return httpx.Response(state.status, json=state.data)
+
+    fake = httpx.Client(transport=httpx.MockTransport(handle))
+    monkeypatch.setattr(rest_api.httpx, "stream", fake.stream)
+    return state
+
+
+def test_answers_with_gemini(web):
+    web.data = {
+        "candidates": [
+            {
+                "finishReason": "STOP",
+                "content": {
+                    "parts": [
+                        {"text": "Hmm", "thought": True},
+                        {"text": "Một trong hai [1]"},
+                    ]
+                },
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 1_000_000,
+            "candidatesTokenCount": 400_000,
+            "thoughtsTokenCount": 600_000,
+        },
+    }
+    response = client.post(
+        "/v1/answers", json={"question": "CAP?", "sources": [SOURCE]}, headers=GEMINI
+    )
+    body = response.json()
+
+    assert body["answer"] == "Một trong hai [1]"
+    assert body["usage"]["output_tokens"] == 1_000_000
+    assert body["usage"]["cost_usd"] == pytest.approx(1.5 + 7.5)
+    assert web.request.url.host == "generativelanguage.googleapis.com"
+    assert web.request.url.path.endswith("/gemini-3.8-flash:generateContent")
+    assert web.request.headers["x-goog-api-key"] == "test-key"
+    assert "test-key" not in str(web.request.url)
+
+
+def test_reports_what_gemini_blocks(web):
+    web.data = {"promptFeedback": {"blockReason": "SAFETY"}}
+    response = client.post("/v1/queries", json={"question": "CAP?"}, headers=GEMINI)
+    assert "declined" in response.json()["detail"]
+
+
+def test_answers_with_deepseek(web):
+    web.data = {
+        "choices": [{"finish_reason": "stop", "message": {"content": "cap"}}],
+        "usage": {
+            "prompt_tokens": 30,
+            "prompt_cache_hit_tokens": 10,
+            "completion_tokens": 5,
+        },
+    }
+    response = client.post(
+        "/v1/queries",
+        json={"question": "CAP?"},
+        headers={**DEEPSEEK, "X-AI-Model": "deepseek-v4-pro"},
+    )
+    sent = json.loads(web.request.content)
+
+    assert response.json()["queries"] == ["cap"]
+    assert response.json()["usage"]["cached_input_tokens"] == 10
+    assert web.request.headers["authorization"] == "Bearer test-key"
+    # The cheaper model is enough to find search words
+    assert sent["model"] == "deepseek-flash"
+    assert sent["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize("headers", [GEMINI, DEEPSEEK])
+@pytest.mark.parametrize(
+    ("status", "data", "expected"),
+    [
+        (400, {"error": {"details": [{"reason": "API_KEY_INVALID"}]}}, "not valid"),
+        (401, {"error": {"message": "key test-key is invalid"}}, "not valid"),
+        (402, {}, "no credit"),
+        (404, {}, "cannot use this model"),
+        (429, {}, "limit"),
+        (500, {}, "could not answer"),
+        (302, {}, "could not answer"),
+    ],
+)
+def test_explains_rest_errors_without_the_key(
+    web, caplog, headers, status, data, expected
+):
+    web.status, web.data = status, data
+    response = client.post("/v1/check", headers=headers)
+
+    assert expected in response.json()["detail"]
+    assert "test-key" not in response.text + caplog.text
+
+
+@pytest.mark.parametrize(
+    ("error", "status"), [(httpx.ReadTimeout("x"), 504), (httpx.ConnectError("x"), 503)]
+)
+def test_explains_network_problems(web, error, status):
+    web.error = error
+    assert client.post("/v1/check", headers=GEMINI).status_code == status
+
+
+def test_stops_waiting_for_an_answer_that_never_ends(web, monkeypatch):
+    monkeypatch.setattr(rest_api, "TIMEOUT_SECONDS", -1)
+    assert client.post("/v1/check", headers=GEMINI).status_code == 504
+
+
+def test_checks_that_the_deepseek_model_exists(web):
+    web.data = {"data": [{"id": "deepseek-flash"}]}
+    unknown = {**DEEPSEEK, "X-AI-Model": "deepseek-v4-pro"}
+
+    assert client.post("/v1/check", headers=DEEPSEEK).status_code == 204
+    assert client.post("/v1/check", headers=unknown).status_code == 502
+
+
+@pytest.mark.parametrize("headers", [GEMINI, DEEPSEEK])
+def test_asks_for_a_missing_rest_key(web, headers):
+    headers = {"X-AI-Provider": headers["X-AI-Provider"]}
+    assert client.post("/v1/check", headers=headers).status_code == 503
+    assert web.request is None
+
+
+def test_every_api_model_has_a_price():
+    for provider in client.get("/v1/providers").json()["providers"]:
+        if provider["id"].endswith("-api"):
+            for model in provider["models"]:
+                assert get_cost(model["id"], 1, 0, 1) is not None
+
+
+def test_deepseek_costs_half_outside_busy_hours():
+    friday = datetime(2027, 1, 1, 7, tzinfo=UTC)
+    saturday = datetime(2027, 1, 2, 7, tzinfo=UTC)
+
+    assert get_cost("deepseek-flash", 1_000_000, 0, 0, friday) == pytest.approx(0.3)
+    assert get_cost("deepseek-flash", 1_000_000, 0, 0, saturday) == pytest.approx(0.15)
+    assert get_cost("unknown", 1, 0, 1) is None
 
 
 def test_stops_the_whole_process_tree_on_timeout():

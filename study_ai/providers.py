@@ -1,4 +1,4 @@
-"""Chooses where a prompt goes: a CLI that is signed in on this machine, or the Claude API."""
+"""Chooses where a prompt goes: a CLI that is signed in on this machine, or an API."""
 
 import os
 import shutil
@@ -7,8 +7,10 @@ from typing import Literal
 from .anthropic_api import ask_api, check_key
 from .claude_cli import ask_claude
 from .codex_cli import ask_codex, list_codex_models
+from .deepseek_api import ask_deepseek, check_deepseek
 from .errors import AiError
-from .schemas import Connection, Model, Provider
+from .gemini_api import ask_gemini, check_gemini
+from .schemas import Connection, Model, Provider, Reply
 
 SEARCH_MODEL = os.environ.get("STUDY_AI_SEARCH_MODEL", "haiku")
 ANSWER_MODEL = os.environ.get("STUDY_AI_ANSWER_MODEL", "sonnet")
@@ -25,6 +27,20 @@ API_MODELS = [
     Model(id="claude-haiku-5-5", name="Claude Haiku 5.5"),
     Model(id="claude-sonnet-5-6", name="Claude Sonnet 5.6"),
     Model(id="claude-opus-5-6", name="Claude Opus 5.6"),
+]
+GEMINI_SEARCH_MODEL = "gemini-3.5-flash-lite"
+GEMINI_ANSWER_MODEL = "gemini-3.8-flash"
+GEMINI_MODELS = [
+    Model(id="gemini-3.5-flash-lite", name="Gemini 3.5 Flash-Lite"),
+    Model(id="gemini-3.8-flash", name="Gemini 3.8 Flash"),
+    Model(id="gemini-helium", name="Gemini Helium"),
+    Model(id="gemini-4-neon", name="Gemini Neon"),
+    Model(id="gemini-4-carbon", name="Gemini Carbon"),
+]
+DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_MODELS = [
+    Model(id="deepseek-flash", name="DeepSeek Flash"),
+    Model(id="deepseek-v4-pro", name="DeepSeek V4 Pro"),
 ]
 
 
@@ -52,6 +68,18 @@ def list_providers() -> list[Provider]:
             default_model=API_ANSWER_MODEL,
             models=API_MODELS,
         ),
+        Provider(
+            id="gemini-api",
+            available=True,
+            default_model=GEMINI_ANSWER_MODEL,
+            models=GEMINI_MODELS,
+        ),
+        Provider(
+            id="deepseek-api",
+            available=True,
+            default_model=DEEPSEEK_MODEL,
+            models=DEEPSEEK_MODELS,
+        ),
     ]
 
 
@@ -66,13 +94,21 @@ def _codex_model(connection: Connection) -> str:
 
 def ask(
     connection: Connection, task: Literal["search", "answer"], system: str, prompt: str
-) -> str:
+) -> Reply:
     quick = task == "search"
     if connection.provider == "codex-cli":
         return ask_codex(system, prompt, _codex_model(connection), quick)
     if connection.provider == "anthropic-api":
         model = API_SEARCH_MODEL if quick else connection.model or API_ANSWER_MODEL
         return ask_api(system, prompt, model, connection.api_key)
+    if connection.provider == "gemini-api":
+        model = (
+            GEMINI_SEARCH_MODEL if quick else connection.model or GEMINI_ANSWER_MODEL
+        )
+        return ask_gemini(system, prompt, model, connection.api_key, quick)
+    if connection.provider == "deepseek-api":
+        model = DEEPSEEK_MODEL if quick else connection.model or DEEPSEEK_MODEL
+        return ask_deepseek(system, prompt, model, connection.api_key, quick)
     return ask_claude(
         system, prompt, SEARCH_MODEL if quick else connection.model or ANSWER_MODEL
     )
@@ -81,6 +117,12 @@ def ask(
 def check(connection: Connection) -> None:
     if connection.provider == "anthropic-api":
         check_key(connection.model or API_ANSWER_MODEL, connection.api_key)
+        return
+    if connection.provider == "gemini-api":
+        check_gemini(connection.model or GEMINI_ANSWER_MODEL, connection.api_key)
+        return
+    if connection.provider == "deepseek-api":
+        check_deepseek(connection.model or DEEPSEEK_MODEL, connection.api_key)
         return
     provider = next(item for item in list_providers() if item.id == connection.provider)
     if not provider.available:
