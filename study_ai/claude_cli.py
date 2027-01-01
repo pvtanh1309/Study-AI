@@ -3,23 +3,14 @@
 import json
 import logging
 import os
-import shutil
-import subprocess
 import tempfile
-from threading import BoundedSemaphore
+
+from .errors import cli_error
+from .process import find, run_cli
 
 logger = logging.getLogger(__name__)
 
-TIMEOUT_SECONDS = 90
-# Every call starts a process and uses the same subscription
-_slots = BoundedSemaphore(2)
-
-
-class ClaudeError(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status = status
-        self.message = message
+NAME = "Claude Code"
 
 
 def _environment() -> dict[str, str]:
@@ -53,53 +44,22 @@ def _command(executable: str, system: str, model: str) -> list[str]:
     ]
 
 
-def _to_error(result: str) -> ClaudeError:
-    text = result.lower()
-    if "limit" in text:
-        return ClaudeError(429, "The Claude usage limit is reached. Try again later.")
-    if any(word in text for word in ("log in", "login", "authenticat", "oauth")):
-        return ClaudeError(503, "Claude is signed out. Run `claude` and sign in again.")
-    return ClaudeError(502, "Claude could not answer. Try again.")
-
-
 def ask_claude(system: str, prompt: str, model: str) -> str:
-    executable = shutil.which("claude")
-    if not executable:
-        raise ClaudeError(503, "The Claude CLI is not installed.")
-
-    if not _slots.acquire(timeout=TIMEOUT_SECONDS):
-        raise ClaudeError(503, "Claude is busy. Try again in a moment.")
-    try:
-        # An empty folder keeps project files such as CLAUDE.md out of the prompt
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-            process = subprocess.run(
-                _command(executable, system, model),
-                input=prompt,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                cwd=folder,
-                env=_environment(),
-                timeout=TIMEOUT_SECONDS,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-    except subprocess.TimeoutExpired as error:
-        raise ClaudeError(504, "Claude took too long to answer.") from error
-    except OSError as error:
-        logger.error("Claude CLI did not start: %s", error)
-        raise ClaudeError(503, "The Claude CLI could not start.") from error
-    finally:
-        _slots.release()
+    executable = find(NAME, "claude")
+    # An empty folder keeps project files such as CLAUDE.md out of the prompt
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        code, stdout, stderr = run_cli(
+            NAME, _command(executable, system, model), prompt, folder, _environment()
+        )
 
     try:
-        output = json.loads(process.stdout)
+        output = json.loads(stdout)
         result = str(output.get("result") or "")
-        failed = bool(output.get("is_error")) or process.returncode != 0
+        failed = bool(output.get("is_error")) or code != 0
     except (ValueError, AttributeError):
-        result, failed = process.stderr or process.stdout, True
+        result, failed = stderr or stdout, True
 
     if failed or not result.strip():
-        logger.error("Claude CLI failed (exit %s): %s", process.returncode, result[:300])
-        raise _to_error(result)
+        logger.error("Claude CLI failed (exit %s): %s", code, result[:300])
+        raise cli_error(NAME, "claude", result)
     return result.strip()

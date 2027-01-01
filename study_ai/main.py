@@ -1,10 +1,10 @@
-import os
+from typing import Annotated
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .claude_cli import ClaudeError, ask_claude
+from .errors import AiError
 from .prompts import (
     ANSWER_SYSTEM,
     QUERIES_SYSTEM,
@@ -12,10 +12,17 @@ from .prompts import (
     parse_queries,
     queries_prompt,
 )
-from .schemas import AnswerRequest, AnswerResponse, QueriesRequest, QueriesResponse
-
-SEARCH_MODEL = os.environ.get("STUDY_AI_SEARCH_MODEL", "haiku")
-ANSWER_MODEL = os.environ.get("STUDY_AI_ANSWER_MODEL", "sonnet")
+from .providers import ask, check, list_providers
+from .schemas import (
+    AnswerRequest,
+    AnswerResponse,
+    Connection,
+    ModelId,
+    ProviderId,
+    ProvidersResponse,
+    QueriesRequest,
+    QueriesResponse,
+)
 
 app = FastAPI(title="study-ai")
 # Stops a website from reaching this service through a domain that resolves to 127.0.0.1
@@ -33,8 +40,8 @@ async def refuse_browsers(request: Request, call_next):
     return await call_next(request)
 
 
-@app.exception_handler(ClaudeError)
-async def on_claude_error(_request: Request, error: ClaudeError) -> JSONResponse:
+@app.exception_handler(AiError)
+async def on_ai_error(_request: Request, error: AiError) -> JSONResponse:
     return JSONResponse({"detail": error.message}, error.status)
 
 
@@ -43,14 +50,39 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-# Plain functions run in a thread pool, so waiting for the CLI does not block the server
+def read_connection(
+    x_ai_provider: Annotated[ProviderId, Header()] = "claude-cli",
+    x_ai_model: Annotated[ModelId | None, Header()] = None,
+    x_ai_key: Annotated[str | None, Header()] = None,
+) -> Connection:
+    return Connection(provider=x_ai_provider, model=x_ai_model, api_key=x_ai_key)
+
+
+ChosenConnection = Annotated[Connection, Depends(read_connection)]
+
+
+# Plain functions run in a thread pool, so waiting for an answer does not block the server
+@app.get("/v1/providers")
+def get_providers() -> ProvidersResponse:
+    return ProvidersResponse(providers=list_providers())
+
+
+@app.post("/v1/check", status_code=204)
+def check_connection(connection: ChosenConnection) -> None:
+    check(connection)
+
+
 @app.post("/v1/queries")
-def create_queries(body: QueriesRequest) -> QueriesResponse:
-    text = ask_claude(QUERIES_SYSTEM, queries_prompt(body.question, body.history), SEARCH_MODEL)
-    return QueriesResponse(queries=parse_queries(text))
+def create_queries(
+    body: QueriesRequest, connection: ChosenConnection
+) -> QueriesResponse:
+    prompt = queries_prompt(body.question, body.history)
+    return QueriesResponse(
+        queries=parse_queries(ask(connection, "search", QUERIES_SYSTEM, prompt))
+    )
 
 
 @app.post("/v1/answers")
-def create_answer(body: AnswerRequest) -> AnswerResponse:
+def create_answer(body: AnswerRequest, connection: ChosenConnection) -> AnswerResponse:
     prompt = answer_prompt(body.question, body.history, body.sources)
-    return AnswerResponse(answer=ask_claude(ANSWER_SYSTEM, prompt, ANSWER_MODEL))
+    return AnswerResponse(answer=ask(connection, "answer", ANSWER_SYSTEM, prompt))
